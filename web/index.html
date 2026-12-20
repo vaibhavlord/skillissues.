@@ -110,25 +110,34 @@
           <div class="console-stream" id="transcript" role="log" aria-label="Program output" aria-live="polite"></div>
         </div>
         <div class="console-body trace-panel" id="trace-panel" role="tabpanel" aria-labelledby="trace-tab" tabindex="0" hidden>
-          <p id="trace-notice" class="trace-notice" role="status">Click Visualize to record a Python run.</p>
+          <p id="trace-notice" class="trace-notice" role="status">Click Visualize to watch your code run one step at a time.</p>
           <div id="trace-content" hidden>
-            <div class="trace-controls">
-              <button id="trace-back" type="button" class="step-button">Back</button>
-              <button id="trace-next" type="button" class="step-button">Next</button>
-              <input id="trace-range" type="range" min="0" max="0" value="0" aria-label="Execution step">
-              <span id="trace-position" aria-live="polite"></span>
+            <div id="trace-head">
+              <div class="trace-controls">
+                <button id="trace-back" type="button" class="step-button">Back</button>
+                <button id="trace-next" type="button" class="step-button trace-primary">Next</button>
+                <button id="trace-play" type="button" class="step-button">Play</button>
+                <select id="trace-speed" class="step-button" aria-label="Playback speed">
+                  <option value="slow">Slow</option>
+                  <option value="normal" selected>Normal</option>
+                  <option value="fast">Fast</option>
+                </select>
+                <span id="trace-position"></span>
+                <input id="trace-range" type="range" min="0" max="0" value="0" aria-label="Step">
+              </div>
+              <section class="trace-now" aria-labelledby="trace-location">
+                <div class="trace-code"><h3 id="trace-location"></h3><code id="trace-line"></code></div>
+                <div id="trace-explanation" aria-live="polite"></div>
+                <p id="trace-working" hidden></p>
+              </section>
             </div>
-            <section class="trace-section" aria-labelledby="trace-location">
-              <h3 id="trace-location" aria-live="polite"></h3>
-              <pre id="trace-line" class="trace-code"></pre>
-            </section>
             <section class="trace-section" aria-labelledby="trace-variables">
-              <h3 id="trace-variables">Variables</h3>
+              <h3 id="trace-variables">Variables after this step</h3>
               <div id="trace-frames"></div>
             </section>
             <section class="trace-section" aria-labelledby="trace-output-heading">
-              <h3 id="trace-output-heading">Output so far</h3>
-              <pre id="trace-output" class="trace-code"></pre>
+              <h3 id="trace-output-heading">Printed so far</h3>
+              <pre id="trace-output"></pre>
             </section>
           </div>
         </div>

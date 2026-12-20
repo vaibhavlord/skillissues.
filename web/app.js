@@ -664,6 +664,9 @@ function handleRunEvent(run, event) {
     case "trace":
       if (run.visualize) visualizer.addStep(event.step);
       break;
+    case "trace-info":
+      if (run.visualize) visualizer.describe(event.info);
+      break;
     case "trace-limit":
       if (run.visualize) visualizer.limit();
       break;
