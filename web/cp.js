@@ -3,6 +3,7 @@ import { onSamplesChanged, requestCompiler } from "./cp-bridge.js";
 const maxInputSize = 256 * 1024;
 const maxCodeLength = 65536;
 const startupTimeout = 20000;
+const packageTimeout = 60000;
 const testTimeout = 5000;
 const get = (id) => document.getElementById(id);
 
@@ -10,9 +11,9 @@ function tokenize(value) {
   return value.trim().split(/\s+/).join(" ");
 }
 
-function runCase(source, input, signal) {
+async function runCase(source, input, signal, takePython) {
+  const worker = await takePython(signal);
   return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL("./python-worker.js", import.meta.url), { type: "module" });
     let output = "";
     let stderr = "";
     let timer;
@@ -29,20 +30,18 @@ function runCase(source, input, signal) {
       stop();
       return;
     }
-    const unavailable = () => finish({ verdict: "Runner error", message: "Could not start the bundled Python worker." });
+    const unavailable = () => finish({ verdict: "Runner error", message: "The Python worker stopped responding." });
     worker.onerror = unavailable;
     timer = setTimeout(unavailable, startupTimeout);
     worker.onmessage = ({ data }) => {
       switch (data.type) {
-        case "ready":
-          worker.postMessage({ source, batchInput: input });
+        case "packages":
+          clearTimeout(timer);
+          timer = setTimeout(() => finish({ verdict: "Runner error", message: "Python packages took too long to load." }), packageTimeout);
           break;
         case "started":
           clearTimeout(timer);
           timer = setTimeout(() => finish({ verdict: "Timed out", message: "Exceeded the 5-second local test limit." }), testTimeout);
-          break;
-        case "unavailable":
-          unavailable();
           break;
         case "output":
           output += data.text;
@@ -55,6 +54,7 @@ function runCase(source, input, signal) {
           break;
       }
     };
+    worker.postMessage({ source, batchInput: input });
   });
 }
 
@@ -71,7 +71,7 @@ function textField(label, value, editable, limit) {
   return { wrapper, field };
 }
 
-export async function setupCompetitiveTools({ code, problemPath, canTest, setTesting }) {
+export async function setupCompetitiveTools({ code, problemPath, takePython, canTest, setTesting }) {
   document.documentElement.classList.add("cp-mode");
   get("cp-problem").hidden = get("cp-tests").hidden = get("cp-run-tests").hidden = false;
 
@@ -86,7 +86,6 @@ export async function setupCompetitiveTools({ code, problemPath, canTest, setTes
   const storageKey = "skillissues.tests:" + (problemPath || "scratch");
   let problem;
   let suite;
-  let initialized = false;
   let submitting = false;
   let samples = [];
   let custom = [];
@@ -95,8 +94,8 @@ export async function setupCompetitiveTools({ code, problemPath, canTest, setTes
   let updatedProblem;
 
   function refreshControls() {
-    run.disabled = !initialized || !!suite || !cards.length || !code.value.trim();
-    add.disabled = !initialized || !!suite;
+    run.disabled = !!suite || !cards.length || !code.value.trim();
+    add.disabled = !!suite;
     stop.hidden = !suite;
     submit.disabled = submitting || !code.value.trim();
   }
@@ -204,7 +203,7 @@ export async function setupCompetitiveTools({ code, problemPath, canTest, setTes
       return;
     }
     suite = new AbortController();
-    setTesting(true);
+    setTesting(true, cards.length);
     refreshControls();
     if (matchMedia("(max-width: 840px)").matches) get("cp-tests").scrollIntoView({ block: "start" });
     for (const card of cards) {
@@ -222,7 +221,7 @@ export async function setupCompetitiveTools({ code, problemPath, canTest, setTes
         summary.textContent = "Running test " + (index + 1) + " of " + cards.length + "…";
         showResult(card, "Running");
         const { test } = card;
-        const result = await runCase(source, test.input, suite.signal);
+        const result = await runCase(source, test.input, suite.signal, takePython);
         const { output, stderr, message, milliseconds, exitCode } = result;
         const verdict = result.verdict || (exitCode !== 0 ? "Runtime error"
           : !test.check ? "Ran" : tokenize(output) === tokenize(test.output) ? "Passed" : "Wrong answer");
@@ -297,8 +296,11 @@ export async function setupCompetitiveTools({ code, problemPath, canTest, setTes
     loadMessage = problem.interactive ? "This is an interactive problem. Fixed-input local tests cannot simulate the judge."
       : samples.length ? "" : "This problem has no importable samples. You can add a custom test.";
     summary.textContent = loadMessage || "Write your solution, then click Run Tests.";
-    if (initialized) render();
+    render();
   }
+
+  // Custom tests work without waiting for the extension to answer.
+  render();
 
   try {
     const { problems, selected } = await requestCompiler({ type: "compiler-state" });
@@ -314,7 +316,10 @@ export async function setupCompetitiveTools({ code, problemPath, canTest, setTes
         location.href = url.href;
       };
     }
-    if (selected) applyProblem(selected);
+    if (selected) {
+      if (suite) updatedProblem = selected;
+      else applyProblem(selected);
+    }
     if (problemPath) {
       onSamplesChanged(problemPath, async () => {
         try {
@@ -329,8 +334,5 @@ export async function setupCompetitiveTools({ code, problemPath, canTest, setTes
     }
   } catch (error) {
     status.textContent = error.message;
-  } finally {
-    initialized = true;
-    render();
   }
 }

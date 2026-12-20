@@ -1,6 +1,8 @@
 """Serve the static skillissues app for local development."""
 
 import argparse
+import errno
+import sys
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,7 +23,14 @@ def main():
     web_root = Path(__file__).resolve().parent / "web"
     handler = partial(Handler, directory=str(web_root))
 
-    with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as server:
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
+    except OSError as error:
+        if error.errno != errno.EADDRINUSE:
+            raise
+        sys.exit(f"Port {args.port} is already in use. Stop the other preview, or pass --port with another number.")
+
+    with server:
         print(f"skillissues is running at http://127.0.0.1:{server.server_port}/", flush=True)
         try:
             server.serve_forever()

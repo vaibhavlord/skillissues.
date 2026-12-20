@@ -3,17 +3,22 @@ const siteRuntimeURL = new URL("./runtime/v0.29.3/", import.meta.url).href;
 const runtimeURL = new URL(import.meta.url).searchParams.has("cdn") ? cdnRuntimeURL : siteRuntimeURL;
 const maxOutput = 256 * 1024;
 const waiting = -2;
+const runnerFilename = "<skillissues>";
+const batchInputPath = "/tmp/skillissues-input";
 
 const runScript = `
+import asyncio
+import atexit
 import builtins
+import os
 import runpy
 import sys
+import time
 import traceback
 
-def install_console_input(set_prompt, batch):
-    if batch:
-        return
+console_out, console_err = sys.stdout, sys.stderr
 
+def install_console_input(set_prompt):
     native_input = builtins.input
     stdin, stdout = sys.stdin, sys.stdout
 
@@ -28,13 +33,61 @@ def install_console_input(set_prompt, batch):
 
     builtins.input = input
 
-def run_script(trace=None):
-    sys.argv[:] = ["main.py"]
-    sys.stdout.reconfigure(line_buffering=True)
-    sys.stderr.reconfigure(line_buffering=True)
+def install_batch_input():
+    # A real file on descriptor 0 behaves like the redirected input of a judge.
+    descriptor = os.open(batch_input_path, os.O_RDONLY)
+    os.dup2(descriptor, 0)
+    os.close(descriptor)
+
+def install_sleep(flush_console):
+    native_sleep = time.sleep
+
+    def sleep(seconds, /):
+        flush_console()
+        native_sleep(seconds)
+
+    time.sleep = sleep
+
+class ConsoleSelector:
+    # Timers are the only event source: the runtime has no sockets or threads.
+    def select(self, timeout=None):
+        if timeout is None or timeout > 0:
+            time.sleep(3600 if timeout is None else timeout)
+        return []
+
+class ConsoleEventLoop(asyncio.BaseEventLoop):
+    def __init__(self):
+        super().__init__()
+        self._selector = ConsoleSelector()
+
+    def _process_events(self, events):
+        pass
+
+    def _write_to_self(self):
+        pass
+
+class ConsoleEventLoopPolicy(asyncio.DefaultEventLoopPolicy):
+    _loop_factory = ConsoleEventLoop
+
+def install_event_loop():
+    # Pyodide's browser loop only advances after the script has returned.
+    asyncio._set_running_loop(None)
+    asyncio.set_event_loop_policy(ConsoleEventLoopPolicy())
+
+def user_traceback(error):
+    # Keep runner frames out of the traceback.
+    frame = error.__traceback__
+    while frame and frame.tb_frame.f_code.co_filename != "main.py":
+        frame = frame.tb_next
+    current = frame
+    while current:
+        while current.tb_next and current.tb_next.tb_frame.f_code.co_filename == runner_filename:
+            current.tb_next = current.tb_next.tb_next
+        current = current.tb_next
+    return frame
+
+def execute():
     try:
-        if trace is not None:
-            sys.settrace(trace)
         runpy.run_path("main.py", run_name="__main__")
     except SystemExit as error:
         if error.code is None:
@@ -44,19 +97,37 @@ def run_script(trace=None):
         print(error.code, file=sys.stderr)
         return 1
     except BaseException as error:
-        frame = error.__traceback__
-        while frame and frame.tb_frame.f_code.co_filename != "main.py":
-            frame = frame.tb_next
-        traceback.print_exception(type(error), error, frame)
+        traceback.print_exception(type(error), error, user_traceback(error))
         return 1
+    return 0
+
+def flush_streams():
+    for stream in (sys.stdout, sys.stderr, console_out, console_err):
+        try:
+            stream.flush()
+        except Exception:
+            pass  # The program may have closed or replaced its streams.
+
+def run_script(trace=None):
+    sys.argv[:] = ["main.py"]
+    sys.stdout.reconfigure(line_buffering=True)
+    sys.stderr.reconfigure(line_buffering=True)
+    try:
+        if trace is not None:
+            sys.settrace(trace)
+        return execute()
     finally:
         if trace is not None:
             sys.settrace(None)
-        sys.stdout.flush()
-        sys.stderr.flush()
-    return 0
+        atexit._run_exitfuncs()
+        flush_streams()
 
-install_console_input(set_console_prompt, batch_mode)
+if batch_mode:
+    install_batch_input()
+else:
+    install_console_input(set_console_prompt)
+install_sleep(flush_console)
+install_event_loop()
 `;
 
 const traceScript = `
@@ -126,6 +197,8 @@ def trace_user_code(frame, event, arg):
             sys.settrace(None)
             return None
         trace_count += 1
+        if not console_out.closed:
+            console_out.flush()
         frames = []
         current = frame
         while current is not None and len(frames) < 4:
@@ -165,14 +238,15 @@ self.addEventListener("message", async ({ data: { source, sharedInput, batchInpu
   const inputDecoder = new TextDecoder();
   const batchBytes = typeof batchInput === "string" ? encoder.encode(batchInput) : null;
   const stderrDecoder = batchBytes ? new TextDecoder() : decoder;
-  let batchOffset = 0;
   let remainder = new Uint8Array();
   let inputEnded = false;
   let inputPrompt = "";
   let output = "";
   let errors = "";
   let outputBytes = 0;
-  let lastFlush = -Infinity;
+  let flushWindow = -Infinity;
+  let flushes = 0;
+  let inputWait = 0;
   let stopped = false;
   let started;
 
@@ -182,7 +256,16 @@ self.addEventListener("message", async ({ data: { source, sharedInput, batchInpu
     if (errors) emit({ type: "stderr", text: errors });
     output = "";
     errors = "";
-    lastFlush = performance.now();
+  }
+
+  // Send the first lines at once, then batch while a program prints quickly.
+  function canFlushNow() {
+    const now = performance.now();
+    if (now - flushWindow >= 25) {
+      flushWindow = now;
+      flushes = 0;
+    }
+    return flushes++ < 40;
   }
 
   function done(exitCode, details) {
@@ -191,7 +274,7 @@ self.addEventListener("message", async ({ data: { source, sharedInput, batchInpu
     output += decoder.decode();
     if (batchBytes) errors += stderrDecoder.decode();
     flushOutput();
-    emit({ type: "done", exitCode, milliseconds: Math.round(performance.now() - started), ...details });
+    emit({ type: "done", exitCode, milliseconds: Math.round(performance.now() - started - inputWait), ...details });
   }
 
   function write(buffer, isError = false) {
@@ -202,7 +285,7 @@ self.addEventListener("message", async ({ data: { source, sharedInput, batchInpu
     if (isError && batchBytes) errors += stderrDecoder.decode(bytes, { stream: true });
     else output += decoder.decode(bytes, { stream: true });
     if (accepted < buffer.length) done(1, { message: "Run stopped after reaching the console output limit." });
-    else if (output.length + errors.length >= 4096 || performance.now() - lastFlush >= 25) flushOutput();
+    else if (output.length + errors.length >= 4096 || canFlushNow()) flushOutput();
     return buffer.length;
   }
 
@@ -226,7 +309,9 @@ self.addEventListener("message", async ({ data: { source, sharedInput, batchInpu
     Atomics.store(inputState, 0, waiting);
     emit({ type: "input", prompt: inputPrompt });
     inputPrompt = "";
+    const waitStarted = performance.now();
     while (Atomics.load(inputState, 0) === waiting) Atomics.wait(inputState, 0, waiting);
+    inputWait += performance.now() - waitStarted;
     const byteCount = Atomics.load(inputState, 0);
     if (byteCount === -1) {
       inputEnded = true;
@@ -237,12 +322,7 @@ self.addEventListener("message", async ({ data: { source, sharedInput, batchInpu
 
   function read(buffer) {
     if (!buffer.length) return 0;
-    if (batchBytes) {
-      const bytes = batchBytes.subarray(batchOffset, batchOffset + buffer.length);
-      buffer.set(bytes);
-      batchOffset += bytes.length;
-      return bytes.length;
-    }
+    if (batchBytes) return 0;
     if (!remainder.length) {
       const line = readLine();
       if (line === null) return 0;
@@ -254,13 +334,33 @@ self.addEventListener("message", async ({ data: { source, sharedInput, batchInpu
     return length;
   }
 
+  async function loadPackages() {
+    let announced = false;
+    const messageCallback = () => {
+      if (!announced) emit({ type: "packages" });
+      announced = true;
+    };
+    try {
+      await pyodide.loadPackagesFromImports(source, { messageCallback, errorCallback() {} });
+    } catch {
+      // The import itself reports a missing package.
+    }
+  }
+
+  await loadPackages();
   started = performance.now();
   try {
     pyodide.setStdin({ read });
     pyodide.setStdout({ write });
     pyodide.setStderr({ write: (buffer) => write(buffer, true) });
     pyodide.globals.set("set_console_prompt", setPrompt);
+    pyodide.globals.set("flush_console", flushOutput);
+    pyodide.globals.set("runner_filename", runnerFilename);
     pyodide.globals.set("batch_mode", !!batchBytes);
+    if (batchBytes) {
+      pyodide.FS.writeFile(batchInputPath, batchBytes);
+      pyodide.globals.set("batch_input_path", batchInputPath);
+    }
     if (visualize) {
       pyodide.globals.set("record_trace_step", (step) => {
         if (stopped) return;
@@ -271,8 +371,13 @@ self.addEventListener("message", async ({ data: { source, sharedInput, batchInpu
     }
     pyodide.FS.writeFile("main.py", source);
     emit({ type: "started" });
-    done(pyodide.runPython(runScript + (visualize ? traceScript : "\nrun_script()")));
+    done(pyodide.runPython(runScript + (visualize ? traceScript : "\nrun_script()"), { filename: runnerFilename }));
   } catch (error) {
+    // os._exit() unwinds the runtime with its exit status.
+    if (typeof error.status === "number") {
+      done(error.status & 255);
+      return;
+    }
     if (batchBytes) errors += error.message + "\n";
     else output += error.message + "\n";
     done(1);

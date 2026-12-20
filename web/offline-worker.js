@@ -1,6 +1,6 @@
 const base = new URL(self.registration.scope);
 const cachePrefix = "skillissues:" + base.pathname;
-const appCache = cachePrefix + "app-4";
+const appCache = cachePrefix + "app-5";
 const runtimeCache = cachePrefix + "python-1";
 const appAssets = ["./", "./app.js", "./cp.js", "./cp-bridge.js", "./highlight.js", "./icon.svg", "./index.html", "./python-worker.js", "./style.css", "./visualizer.js"];
 const appURLs = new Set(appAssets.map((asset) => new URL(asset, base).href));
@@ -13,7 +13,10 @@ self.addEventListener("install", (event) => {
 });
 
 self.addEventListener("activate", (event) => {
-  event.waitUntil(Promise.all([1, 2, 3].map((version) => caches.delete(cachePrefix + "app-" + version)))
+  event.waitUntil(caches.keys()
+    .then((names) => Promise.all(names
+      .filter((name) => name.startsWith(cachePrefix + "app-") && name !== appCache)
+      .map((name) => caches.delete(name))))
     .then(() => self.clients.claim()));
 });
 

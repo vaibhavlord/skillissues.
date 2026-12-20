@@ -41,9 +41,10 @@ export function highlight(source) {
       kind = "string";
     }
     if (word) {
+      const attribute = source[match.index - 1] === ".";
       if (expectDefinition) kind = "definition";
-      else if (keywords.has(word) && !(word === "type" && /^(?:[ \t])*\(/.test(source.slice(tokens.lastIndex)))) kind = "keyword";
-      else if (builtins.has(word)) kind = "builtin";
+      else if (!attribute && keywords.has(word) && !(word === "type" && /^(?:[ \t])*\(/.test(source.slice(tokens.lastIndex)))) kind = "keyword";
+      else if (!attribute && builtins.has(word)) kind = "builtin";
       else if (/^[ \t]*\(/.test(source.slice(tokens.lastIndex))) kind = "call";
       expectDefinition = word === "def" || word === "class";
     } else if (value.trim() || value.includes("\n")) {

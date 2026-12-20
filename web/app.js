@@ -1,11 +1,7 @@
-import { inject } from '@vercel/analytics';
-
 import { highlight } from "./highlight.js";
 import { createVisualizer } from "./visualizer.js";
 import { setupCompetitiveTools } from "./cp.js";
 import { isBundledWorkspace, isHostedWorkspace } from "./cp-bridge.js";
-
-inject();
 
 const starterCode = 'print("Hello, Python!")\n';
 const isExtension = isBundledWorkspace;
@@ -43,6 +39,8 @@ const clearButton = byId("clear");
 const notice = byId("notice");
 const maxInputBytes = 4096;
 const pythonLoadTimeout = 20000;
+const packageLoadTimeout = 60000;
+const outputChunkLength = 4096;
 const canUseLiveInput = window.crossOriginIsolated && typeof SharedArrayBuffer === "function";
 const encoder = new TextEncoder();
 const themeButtons = document.querySelectorAll("[data-theme-choice]");
@@ -52,12 +50,23 @@ runButton.title = runTooltip;
 
 let activeRun = null;
 let testing = false;
-let preparedPython = null;
+let testRequest = null;
+// Workers that are loading Python or waiting for a program.
+const standby = new Set();
+let standbyTarget = 1;
 let preferredRuntime = "site";
-let currentLine = -1;
-let tracedLine = -1;
+let drawnLines = [];
+let currentRow = null;
+let currentNumber = null;
+let tracedRow = null;
+let tracedNumber = null;
 let leaveEditor = false;
+let saveTimeout;
 let noticeTimeout;
+let pendingOutput = "";
+let outputFrame = 0;
+let outputTimeout = 0;
+let outputChunk = null;
 const visualizer = createVisualizer(showTraceLine);
 
 function prepareOfflineCache() {
@@ -78,8 +87,9 @@ function prepareOfflineCache() {
     };
     const timeout = window.setTimeout(ready, 2500);
     serviceWorkers.addEventListener("controllerchange", ready);
-    registration.then(() => {
-      if (serviceWorkers.controller) ready();
+    registration.then(({ active, installing, waiting }) => {
+      // A forced reload stays uncontrolled even though the cache is already set up.
+      if (serviceWorkers.controller || (active && !installing && !waiting)) ready();
     }, ready);
   });
 }
@@ -125,19 +135,44 @@ function updateCursor() {
   const row = before.split("\n").length - 1;
   const column = Array.from(before.slice(before.lastIndexOf("\n") + 1)).length + 1;
   cursor.textContent = "Ln " + (row + 1) + ", Col " + column;
-  if (row === currentLine) return;
-  codeLines.children[currentLine]?.classList.remove("current");
-  gutter.children[currentLine]?.classList.remove("current");
-  codeLines.children[row]?.classList.add("current");
-  gutter.children[row]?.classList.add("current");
-  currentLine = row;
+  const line = codeLines.children[row] ?? null;
+  const number = gutter.children[row] ?? null;
+  if (line === currentRow && number === currentNumber) return;
+  currentRow?.classList.remove("current");
+  currentNumber?.classList.remove("current");
+  line?.classList.add("current");
+  number?.classList.add("current");
+  currentRow = line;
+  currentNumber = number;
+}
+
+// Replace only the rows that changed, so typing stays fast in long files.
+function drawLines(lines) {
+  const shared = Math.min(lines.length, drawnLines.length);
+  let start = 0;
+  while (start < shared && lines[start] === drawnLines[start]) start++;
+  let tail = 0;
+  while (tail < shared - start && lines[lines.length - 1 - tail] === drawnLines[drawnLines.length - 1 - tail]) tail++;
+
+  let next = codeLines.children[start] ?? null;
+  for (let index = start; index < drawnLines.length - tail; index++) {
+    const row = next;
+    next = row.nextElementSibling;
+    row.remove();
+  }
+  const html = lines.slice(start, lines.length - tail).map((line) => '<div class="code-line">' + line + "</div>").join("");
+  if (next) next.insertAdjacentHTML("beforebegin", html);
+  else codeLines.insertAdjacentHTML("beforeend", html);
+
+  while (gutter.childElementCount > lines.length) gutter.lastElementChild.remove();
+  let numbers = "";
+  for (let index = gutter.childElementCount; index < lines.length; index++) numbers += "<div>" + (index + 1) + "</div>";
+  if (numbers) gutter.insertAdjacentHTML("beforeend", numbers);
+  drawnLines = lines;
 }
 
 function drawEditor() {
-  const lines = highlight(code.value);
-  codeLines.innerHTML = lines.map((line) => '<div class="code-line">' + line + "</div>").join("");
-  gutter.innerHTML = lines.map((_, index) => "<div>" + (index + 1) + "</div>").join("");
-  currentLine = -1;
+  drawLines(highlight(code.value));
   updateCursor();
   syncScroll();
   if (!activeRun) runButton.disabled = visualizeButton.disabled = testing || !code.value.trim();
@@ -145,17 +180,17 @@ function drawEditor() {
 }
 
 function showTraceLine(line, source, scroll) {
-  codeLines.children[tracedLine]?.classList.remove("executing");
-  gutter.children[tracedLine]?.classList.remove("executing");
-  tracedLine = -1;
+  tracedRow?.classList.remove("executing");
+  tracedNumber?.classList.remove("executing");
+  tracedRow = tracedNumber = null;
   if (!line || tracePanel.hidden || code.value !== source) return;
-  const row = codeLines.children[line - 1];
-  if (!row) return;
-  tracedLine = line - 1;
-  row.classList.add("executing");
-  gutter.children[tracedLine].classList.add("executing");
+  tracedRow = codeLines.children[line - 1] ?? null;
+  tracedNumber = gutter.children[line - 1] ?? null;
+  if (!tracedRow) return;
+  tracedRow.classList.add("executing");
+  tracedNumber.classList.add("executing");
   if (scroll) {
-    const bounds = row.getBoundingClientRect();
+    const bounds = tracedRow.getBoundingClientRect();
     const viewport = code.getBoundingClientRect();
     if (bounds.top < viewport.top || bounds.bottom > viewport.bottom) {
       code.scrollTop += bounds.top - viewport.top - (viewport.height - bounds.height) / 2;
@@ -164,10 +199,20 @@ function showTraceLine(line, source, scroll) {
   }
 }
 
-function editorChanged() {
+function saveCode() {
+  if (!saveTimeout) return;
+  window.clearTimeout(saveTimeout);
+  saveTimeout = 0;
   saveSetting(draftKey, code.value);
+}
+
+function editorChanged() {
+  if (!saveTimeout) saveTimeout = window.setTimeout(saveCode, 300);
   drawEditor();
 }
+
+window.addEventListener("pagehide", saveCode);
+document.addEventListener("visibilitychange", () => { if (document.hidden) saveCode(); });
 
 function insertAtSelection(text) {
   // insertText gives the browser's native undo stack the edit when supported.
@@ -213,6 +258,28 @@ function deleteIndentation(event) {
   return true;
 }
 
+// Indent or outdent every line the selection touches.
+function shiftLines(outdent) {
+  const { value, selectionStart: start, selectionEnd: end, selectionDirection } = code;
+  const firstLine = value.lastIndexOf("\n", start - 1) + 1;
+  const lastCharacter = end > start && value[end - 1] === "\n" ? end - 1 : end;
+  const nextLine = value.indexOf("\n", lastCharacter);
+  const blockEnd = nextLine === -1 ? value.length : nextLine;
+  const lines = value.slice(firstLine, blockEnd).split("\n");
+  const shifted = lines.map((line) => {
+    if (outdent) return line.replace(/^(?:\t| {1,4})/, "");
+    return line ? " ".repeat(indentWidth) + line : line;
+  });
+  const text = shifted.join("\n");
+  if (text === lines.join("\n")) return;
+  const firstShift = shifted[0].length - lines[0].length;
+  code.setSelectionRange(firstLine, blockEnd);
+  insertAtSelection(text);
+  const newStart = Math.max(firstLine, start + firstShift);
+  code.setSelectionRange(newStart, Math.max(newStart, end + text.length - (blockEnd - firstLine)), selectionDirection);
+  updateCursor();
+}
+
 function editMatchingPair(event) {
   const key = event.key;
   if (key === "Backspace") return deleteMatchingPair(event);
@@ -236,6 +303,12 @@ function editMatchingPair(event) {
     }
   }
   if (!closing) return false;
+  if (start === end) {
+    // Pair only where a new expression can start, not inside "don't" or before existing code.
+    if (/[^\s)\]}:;,=]/.test(value[end] ?? "")) return false;
+    const word = value.slice(0, start).match(/[\p{L}\p{N}_]+$/u)?.[0];
+    if (quote && word && !/^(?:br|rb|fr|rf|tr|rt|[bruft])$/i.test(word)) return false;
+  }
 
   event.preventDefault();
   const selected = value.slice(start, end);
@@ -263,8 +336,14 @@ code.addEventListener("keydown", (event) => {
     leaveEditor = false;
     return;
   }
-  if (event.key === "Tab" && !leaveEditor && !event.shiftKey) {
+  if (event.key === "Shift") return;
+  if (event.key === "Tab" && !leaveEditor) {
     event.preventDefault();
+    const selected = code.value.slice(code.selectionStart, code.selectionEnd);
+    if (event.shiftKey || selected.includes("\n")) {
+      shiftLines(event.shiftKey);
+      return;
+    }
     const column = code.value.slice(0, code.selectionStart).split("\n").at(-1).length;
     insertAtSelection(" ".repeat(indentWidth - (column % indentWidth)));
   }
@@ -341,13 +420,63 @@ for (const [index, tab] of consoleTabs.entries()) {
 
 function showOutput(text, className) {
   if (!text) return;
-  const node = className ? Object.assign(document.createElement("span"), { className, textContent: text }) : document.createTextNode(text);
-  transcript.append(node);
+  flushOutput();
+  const pinned = outputAtEnd();
+  if (className) {
+    transcript.append(Object.assign(document.createElement("span"), { className, textContent: text }));
+    outputChunk = null;
+  } else {
+    appendOutput(text);
+  }
   copyButton.disabled = clearButton.disabled = false;
-  scrollConsole(outputPanel);
+  if (pinned) scrollConsole(outputPanel);
+}
+
+function outputAtEnd() {
+  return outputPanel.scrollHeight - outputPanel.scrollTop - outputPanel.clientHeight < 40;
+}
+
+// Separate blocks keep the browser from laying out the whole transcript again.
+function appendOutput(text) {
+  while (text) {
+    if (!outputChunk) {
+      outputChunk = document.createElement("div");
+      outputChunk.append("");
+      transcript.append(outputChunk);
+    }
+    const node = outputChunk.firstChild;
+    const lineEnd = text.indexOf("\n", Math.max(0, outputChunkLength - node.length));
+    if (lineEnd === -1) {
+      node.appendData(text);
+      return;
+    }
+    node.appendData(text.slice(0, lineEnd + 1));
+    text = text.slice(lineEnd + 1);
+    outputChunk = null;
+  }
+}
+
+function queueOutput(text) {
+  pendingOutput += text;
+  if (outputFrame) return;
+  outputFrame = window.requestAnimationFrame(flushOutput);
+  // Animation frames pause in a background tab.
+  outputTimeout = window.setTimeout(flushOutput, 120);
+}
+
+function flushOutput() {
+  window.cancelAnimationFrame(outputFrame);
+  window.clearTimeout(outputTimeout);
+  outputFrame = 0;
+  const text = pendingOutput;
+  pendingOutput = "";
+  showOutput(text);
 }
 
 function clearOutput() {
+  pendingOutput = "";
+  flushOutput();
+  outputChunk = null;
   transcript.replaceChildren();
   copyButton.disabled = clearButton.disabled = true;
   empty.hidden = !!activeRun;
@@ -359,6 +488,7 @@ function clearOutput() {
 
 clearButton.addEventListener("click", clearOutput);
 copyButton.addEventListener("click", async () => {
+  flushOutput();
   try {
     await navigator.clipboard.writeText(transcript.textContent);
     announce("Output copied");
@@ -428,6 +558,7 @@ function queueInput(endInput = false) {
   run.queued = lines;
   run.nextLine = 0;
   run.waiting = false;
+  run.inputWait += performance.now() - run.waitStarted;
   hideInput();
   setState("running", "Running");
   writeInput(run, run.queued[run.nextLine++]);
@@ -461,9 +592,9 @@ liveStdin.addEventListener("keydown", (event) => {
 function finishRun(run, event) {
   if (activeRun !== run) return;
   window.clearTimeout(run.timeout);
-  if (run.worker) run.worker.terminate();
-  else discardPreparedPython();
+  run.worker?.terminate();
   activeRun = null;
+  flushOutput();
   hideInput();
   selectConsoleTab(run.visualize ? traceTab : outputTab);
   if (run.visualize) visualizer.finish(event);
@@ -498,9 +629,10 @@ function finishRun(run, event) {
 
 function stopRun(message = "Run stopped.") {
   const run = activeRun;
+  if (run?.waiting) run.inputWait += performance.now() - run.waitStarted;
   if (run) finishRun(run, {
     message,
-    milliseconds: Math.round(performance.now() - (run.started ?? run.created)),
+    milliseconds: Math.round(performance.now() - (run.started ?? run.created) - run.inputWait),
   });
 }
 
@@ -513,13 +645,20 @@ function resumeRunClock(run) {
 function handleRunEvent(run, event) {
   if (activeRun !== run) return;
   switch (event.type) {
+    case "packages":
+      window.clearTimeout(run.timeout);
+      run.timeout = window.setTimeout(() => {
+        finishRun(run, { error: "Python packages took too long to load. Check your connection and press Run to try again." });
+      }, packageLoadTimeout);
+      setState("running", "Loading packages…");
+      break;
     case "started":
       run.started = performance.now();
       resumeRunClock(run);
       setState("running", "Running");
       break;
     case "output":
-      showOutput(event.text);
+      queueOutput(event.text);
       if (run.visualize) visualizer.addOutput(event.text);
       break;
     case "trace":
@@ -537,48 +676,66 @@ function handleRunEvent(run, event) {
         window.clearTimeout(run.timeout);
         run.timeout = window.setTimeout(() => stopRun("Input timed out."), 300000);
         run.waiting = true;
+        run.waitStarted = performance.now();
         showInput();
       }
       break;
     case "done":
       finishRun(run, event);
-      preparePython();
       break;
   }
 }
 
-function discardPreparedPython() {
-  if (!preparedPython) return;
-  window.clearTimeout(preparedPython.timeout);
-  preparedPython.worker?.terminate();
-  preparedPython = null;
+function preparePython() {
+  while (standby.size < standbyTarget) {
+    const preparation = { worker: null, ready: false, timeout: 0 };
+    standby.add(preparation);
+    // Give the service worker a chance to cache the runtime on a first visit.
+    offlineCacheReady.then(() => {
+      if (standby.has(preparation)) loadPython(preparation, preferredRuntime, !isExtension);
+    });
+  }
 }
 
-async function preparePython() {
-  if (preparedPython) return;
-  const preparation = { worker: null, ready: false };
-  preparedPython = preparation;
-  // Give the service worker a chance to cache the runtime on a first visit.
-  await offlineCacheReady;
-  if (preparedPython === preparation) loadPython(preparation, preferredRuntime, !isExtension);
+function takeReadyWorker() {
+  for (const preparation of standby) {
+    if (!preparation.ready) continue;
+    standby.delete(preparation);
+    return preparation.worker;
+  }
+  return null;
+}
+
+function setStandbyTarget(count) {
+  standbyTarget = count;
+  // Keep the workers that are furthest along.
+  const extra = [...standby].sort((left, right) => right.ready - left.ready).slice(count);
+  for (const preparation of extra) {
+    window.clearTimeout(preparation.timeout);
+    preparation.worker?.terminate();
+    standby.delete(preparation);
+  }
+  preparePython();
 }
 
 function loadPython(preparation, runtime, canRetry) {
   let worker = null;
   function failed() {
-    if (preparedPython !== preparation || preparation.worker !== worker) return;
+    if (!standby.has(preparation) || preparation.worker !== worker) return;
     window.clearTimeout(preparation.timeout);
     worker?.terminate();
     preparation.worker = null;
     preparation.ready = false;
     if (canRetry) {
-      if (activeRun) setState("running", "Retrying Python startup…");
+      if (activeRun && !activeRun.worker) setState("running", "Retrying Python startup…");
       loadPython(preparation, runtime === "site" ? "cdn" : "site", false);
     } else {
-      preparedPython = null;
-      if (activeRun) finishRun(activeRun, {
-        error: isExtension ? "The bundled Python runtime could not start." : "Python could not start from either runtime source. Check your connection and press Run to try again.",
-      });
+      standby.delete(preparation);
+      if (standby.size) return;
+      const error = isExtension ? "The bundled Python runtime could not start." : "Python could not start from either runtime source. Check your connection and press Run to try again.";
+      testRequest?.reject(new Error(error));
+      // A failed standby must not end a run that already has its own worker.
+      if (activeRun && !activeRun.worker) finishRun(activeRun, { error });
     }
   }
 
@@ -594,20 +751,21 @@ function loadPython(preparation, runtime, canRetry) {
   worker.onerror = failed;
   worker.onmessage = ({ data }) => {
     if (data.type === "unavailable") failed();
-    if (data.type !== "ready" || preparedPython !== preparation || preparation.worker !== worker) return;
+    if (data.type !== "ready" || !standby.has(preparation) || preparation.worker !== worker) return;
     window.clearTimeout(preparation.timeout);
     preparation.ready = true;
     preferredRuntime = runtime;
     startPreparedRun();
+    startPreparedTest();
   };
   preparation.timeout = window.setTimeout(failed, pythonLoadTimeout);
 }
 
 function startPreparedRun() {
   const run = activeRun;
-  if (!run || !preparedPython?.ready) return;
-  const { worker } = preparedPython;
-  preparedPython = null;
+  if (!run || run.worker) return;
+  const worker = takeReadyWorker();
+  if (!worker) return;
   run.worker = worker;
   setState("running", "Running");
   const failed = () => finishRun(run, { error: "The Python worker stopped responding. Press Run to try again." });
@@ -619,6 +777,36 @@ function startPreparedRun() {
   } catch {
     failed();
   }
+  // Warm the next worker now so a rerun, or a run after Stop, starts at once.
+  preparePython();
+}
+
+function startPreparedTest() {
+  if (!testRequest) return;
+  const worker = takeReadyWorker();
+  if (!worker) return;
+  testRequest.resolve(worker);
+  preparePython();
+}
+
+// Hand the standby worker to a test case. The caller terminates it.
+function takePython(signal) {
+  return new Promise((resolve, reject) => {
+    const settle = (callback) => (value) => {
+      signal.removeEventListener("abort", abort);
+      testRequest = null;
+      callback(value);
+    };
+    const abort = () => testRequest?.reject(signal.reason);
+    testRequest = { resolve: settle(resolve), reject: settle(reject) };
+    signal.addEventListener("abort", abort);
+    if (signal.aborted) {
+      abort();
+      return;
+    }
+    preparePython();
+    startPreparedTest();
+  });
 }
 
 function runCode({ fromRShortcut = false, visualize = false } = {}) {
@@ -634,6 +822,7 @@ function runCode({ fromRShortcut = false, visualize = false } = {}) {
   const run = {
     source,
     sharedInput,
+    worker: null,
     fromRShortcut,
     visualize,
     created: performance.now(),
@@ -641,9 +830,12 @@ function runCode({ fromRShortcut = false, visualize = false } = {}) {
     queued: [],
     nextLine: 0,
     waiting: false,
+    waitStarted: 0,
+    inputWait: 0,
     inputState: sharedInput ? new Int32Array(sharedInput, 0, 1) : null,
     inputBytes: sharedInput ? new Uint8Array(sharedInput, Int32Array.BYTES_PER_ELEMENT) : null,
   };
+  saveCode();
   activeRun = run;
   inputTranscript.replaceChildren();
   if (visualize) visualizer.start(source);
@@ -668,16 +860,29 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
+function loadAnalytics() {
+  // Vercel serves this script only on deployed sites.
+  if (location.protocol !== "https:") return;
+  window.va = window.va || function () { (window.vaq = window.vaq || []).push(arguments); };
+  const script = document.createElement("script");
+  script.defer = true;
+  script.src = "/_vercel/insights/script.js";
+  document.head.append(script);
+}
+
 drawEditor();
 preparePython();
+loadAnalytics();
 if (competitiveWorkspace) setupCompetitiveTools({
   code,
   problemPath,
+  takePython,
   canTest: () => !activeRun,
-  setTesting(value) {
+  setTesting(value, cases = 1) {
     testing = value;
     setRunning(false);
-    if (value) discardPreparedPython();
-    else preparePython();
+    // Each case needs a fresh Python, so load a few ahead when the device has cores to spare.
+    const spare = Math.max(1, Math.floor((navigator.hardwareConcurrency || 2) / 2) - 1);
+    setStandbyTarget(value ? Math.min(3, cases, spare) : 1);
   },
 });

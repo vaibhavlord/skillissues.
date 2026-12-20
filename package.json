@@ -2,10 +2,10 @@
   "name": "skillissues",
   "private": true,
   "scripts": {
-    "build": "node scripts/copy-runtime.mjs"
+    "check": "node scripts/check.mjs",
+    "build": "node scripts/check.mjs && node scripts/copy-runtime.mjs"
   },
   "dependencies": {
-    "@vercel/analytics": "^2.0.1",
     "pyodide": "0.29.3"
   }
 }

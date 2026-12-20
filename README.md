@@ -7,8 +7,14 @@
 - **Worker-based execution.** The page loads Pyodide in a standby Web Worker. Pressing Play sends the source to that worker, which writes a virtual `main.py` and runs it with `runpy.run_path()`. It streams stdout and stderr back to the output pane while the editor stays responsive. [Worker implementation](web/python-worker.js)
 - **Interactive input and output.** When Python reads input, the Input tab opens and focuses the cursor beside any `input()` prompt. Enter submits a reply, and Ctrl+D sends end of input. The worker waits on `Atomics.wait()`, and the page uses a `SharedArrayBuffer` and `Atomics.notify()` to resume it. A regular run opens Output to show stdout and stderr. Live input uses the cross-origin isolation headers included for local preview and hosting. [Console and input handling](web/app.js)
 - **Code visualizer.** Click Visualize to record execution with `sys.settrace()`. The Trace tab lets you replay up to 350 steps, with the source line, local and global variables, and output recorded so far. Use Input as usual if your program prompts for a value. The full transcript stays in Output. [Trace playback](web/visualizer.js)
-- **Stop and reset.** Stop terminates the worker, including when a script is stuck in a loop or waiting for input. A new worker per run gives each script a fresh Python runtime and virtual filesystem. Execution and output limits keep runaway programs from flooding the console. [Run lifecycle](web/app.js)
-- **Editor.** The syntax highlighter classifies Python tokens for display. The editor also handles indentation, matching brackets and quotes, and saving code in browser storage. [Syntax highlighter](web/highlight.js)
+- **Stop and reset.** Stop terminates the worker, including when a script is stuck in a loop or waiting for input. A new worker per run gives each script a fresh Python runtime and virtual filesystem. The next worker starts loading as soon as a run begins, so a rerun or a run after Stop usually starts at once. Execution and output limits keep runaway programs from flooding the console. [Run lifecycle](web/app.js)
+- **Editor.** The syntax highlighter classifies Python tokens for display. Only the lines that change are redrawn, so typing stays quick in long files. The editor also handles indentation (Tab and Shift+Tab move selected lines), matching brackets and quotes, and saving code in browser storage. [Syntax highlighter](web/highlight.js)
+
+## Python support
+
+- **Packages.** Imports of packages that Pyodide ships, such as `numpy`, `pandas`, or `sqlite3`, are downloaded from jsDelivr before the script starts. The first use needs a connection.
+- **`asyncio`.** `asyncio.run()` works with coroutines, tasks, and timers. There are no network sockets.
+- **Not available.** WebAssembly CPython cannot start threads or subprocesses, so `threading.Thread(...).start()` raises `RuntimeError`.
 
 ## Where compilation happens
 
@@ -27,6 +33,8 @@ python3 server.py
 ```
 
 Open [localhost:4173](http://127.0.0.1:4173/). If you have the old preview running, stop it with **Ctrl+C** and start it again from this folder.
+
+Run `npm run check` before you push. It catches syntax errors, leftover merge conflict markers, and imports a browser cannot load. `npm run build` runs it too, so a broken version fails the deployment instead of replacing the working site.
 
 ## Runtime downloads and offline use
 
